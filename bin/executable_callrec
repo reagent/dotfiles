@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# callrec: record a call (your mic + call audio) to an .m4a file with ffmpeg.
+#
+# Setup (once):
+#   brew install blackhole-2ch ffmpeg      # restart the Mac if BlackHole doesn't appear
+#   Audio MIDI Setup > + > Create Multi-Output Device: tick your headphones/speakers AND "BlackHole 2ch"
+#   In Google Meet settings: Speaker = Multi-Output Device; Microphone = your normal mic
+#
+# Use:
+#   callrec start [name]   start recording in the background (default name: call)
+#   callrec stop           stop and finish the file
+#   callrec status         is it recording?
+#   callrec devices        list audio devices ffmpeg can see
+#
+# Env overrides:
+#   CALLREC_MIC   mic device name or index (default: "default", the system input)
+#   CALLREC_CALL  call-audio device (default: "BlackHole 2ch")
+#   CALLREC_DIR   output folder (default: ~/Recordings)
+
+set -euo pipefail
+
+MIC="${CALLREC_MIC:-default}"
+CALL="${CALLREC_CALL:-BlackHole 2ch}"
+DIR="${CALLREC_DIR:-$HOME/Recordings}"
+STATE="${TMPDIR:-/tmp}/callrec"
+PIDFILE="$STATE/pid"
+OUTFILE="$STATE/out"
+LOGFILE="$STATE/ffmpeg.log"
+
+die() { echo "callrec: $*" >&2; exit 1; }
+
+running() { [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+
+devices() {
+  # ffmpeg always exits non-zero after -list_devices; ignore that under pipefail.
+  { ffmpeg -hide_banner -f avfoundation -list_devices true -i "" 2>&1 || true; } \
+    | sed -n '/audio devices/,/^\[in#/p' | sed '/^\[in#/d; s/^\[AVFoundation[^]]*\] //'
+}
+
+start() {
+  command -v ffmpeg >/dev/null || die "ffmpeg not found (brew install ffmpeg)"
+  running && die "already recording to $(cat "$OUTFILE")"
+  devices | grep -F "$CALL" >/dev/null || die "\"$CALL\" not found. Install BlackHole (brew install blackhole-2ch) or set CALLREC_CALL. Run: callrec devices"
+
+  mkdir -p "$DIR" "$STATE"
+  local name="${1:-call}"
+  local out="$DIR/${name}-$(date +%Y-%m-%d-%H%M).m4a"
+
+  # Two inputs (mic + call audio), mixed to mono. Each is downmixed first so
+  # mics with any channel count work.
+  nohup ffmpeg -hide_banner -nostdin -loglevel warning \
+    -f avfoundation -i ":$MIC" \
+    -f avfoundation -i ":$CALL" \
+    -filter_complex "[0:a]aformat=channel_layouts=mono[m];[1:a]aformat=channel_layouts=mono[c];[m][c]amix=inputs=2:duration=longest:normalize=0[a]" \
+    -map "[a]" -c:a aac -b:a 96k "$out" >"$LOGFILE" 2>&1 &
+
+  echo $! >"$PIDFILE"
+  echo "$out" >"$OUTFILE"
+  sleep 2
+  running || { cat "$LOGFILE" >&2; rm -f "$PIDFILE"; die "ffmpeg exited; see errors above"; }
+  echo "Recording -> $out"
+  echo "Stop with: callrec stop"
+}
+
+stop() {
+  running || die "not recording"
+  local pid out
+  pid="$(cat "$PIDFILE")"; out="$(cat "$OUTFILE")"
+  kill -INT "$pid"                      # ffmpeg finishes the file cleanly on SIGINT
+  for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+  rm -f "$PIDFILE"
+  echo "Saved $out ($(du -h "$out" | cut -f1))"
+  echo "Tip: switch your Mac's sound output back to your normal speakers/headphones."
+}
+
+status() {
+  if running; then echo "Recording -> $(cat "$OUTFILE")"; else echo "Not recording"; fi
+}
+
+case "${1:-}" in
+  start) shift; start "${1:-}" ;;
+  stop) stop ;;
+  status) status ;;
+  devices) devices ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
