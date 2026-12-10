@@ -46,15 +46,22 @@ start() {
   local name="${1:-call}"
   local out="$DIR/${name}-$(date +%Y-%m-%d-%H%M).m4a"
 
-  # Two inputs (mic + call audio), mixed to mono. Each is downmixed first so
-  # mics with any channel count work. amix sums without normalizing (so
+  # Two inputs (mic + call audio), mixed to mono. Each is resampled to 48 kHz
+  # with timestamp resync (async=1) first: without it, a Bluetooth mic
+  # (AirPods: 24 kHz) + BlackHole (48 kHz) stalls ffmpeg at 100% CPU within a
+  # second. Each is downmixed so mics with any channel count work. amix sums without normalizing (so
   # neither side gets quieter), then alimiter caps peaks at ~-1 dB so loud
   # overlaps don't clip. level=0 stops alimiter auto-boosting quiet audio.
   nohup ffmpeg -hide_banner -nostdin -loglevel warning \
     -f avfoundation -i ":$MIC" \
     -f avfoundation -i ":$CALL" \
-    -filter_complex "[0:a]aformat=channel_layouts=mono[m];[1:a]aformat=channel_layouts=mono[c];[m][c]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.89:attack=5:release=50:level=0[a]" \
-    -map "[a]" -c:a aac -b:a 96k "$out" >"$LOGFILE" 2>&1 &
+    -filter_complex "[0:a]aresample=48000:async=1,aformat=channel_layouts=mono[m];[1:a]aresample=48000:async=1,aformat=channel_layouts=mono[c];[m][c]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.89:attack=5:release=50:level=0[a]" \
+    -map "[a]" -c:a aac -b:a 96k \
+    -movflags +empty_moov+default_base_moof -frag_duration 2000000 -flush_packets 1 \
+    "$out" >"$LOGFILE" 2>&1 &
+  # Fragmented MP4 flushed in 2 s chunks: the file stays playable even if
+  # ffmpeg crashes or is killed (a plain .m4a is lost without a clean stop).
+  # Don't add frag_keyframe: on audio-only output it never cuts a fragment.
 
   echo $! >"$PIDFILE"
   echo "$out" >"$OUTFILE"
@@ -70,13 +77,30 @@ stop() {
   pid="$(cat "$PIDFILE")"; out="$(cat "$OUTFILE")"
   kill -INT "$pid"                      # ffmpeg finishes the file cleanly on SIGINT
   for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+  if kill -0 "$pid" 2>/dev/null; then
+    # ffmpeg can hang (e.g. AirPods switching Bluetooth modes mid-recording).
+    echo "callrec: ffmpeg didn't stop cleanly; forcing it." >&2
+    kill -TERM "$pid" 2>/dev/null; sleep 1
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+  fi
   rm -f "$PIDFILE"
-  echo "Saved $out ($(du -h "$out" | cut -f1))"
+  local secs
+  secs="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$out" 2>/dev/null || true)"
+  if [[ -z "$secs" || "$secs" == "N/A" ]] || (( ${secs%.*} < 1 )); then
+    [[ -s "$LOGFILE" ]] && cat "$LOGFILE" >&2
+    die "recording FAILED: $out has no audio. If using AirPods, try CALLREC_MIC=\"MacBook Air Microphone\"."
+  fi
+  echo "Saved $out ($(du -h "$out" | cut -f1), ${secs%.*}s)"
   echo "Tip: switch your Mac's sound output back to your normal speakers/headphones."
 }
 
 status() {
-  if running; then echo "Recording -> $(cat "$OUTFILE")"; else echo "Not recording"; fi
+  if ! running; then echo "Not recording"; return; fi
+  local out a b
+  out="$(cat "$OUTFILE")"
+  a=$(stat -f %z "$out" 2>/dev/null || echo 0); sleep 6; b=$(stat -f %z "$out" 2>/dev/null || echo 0)
+  if (( b > a )); then echo "Recording -> $out ($(du -h "$out" | cut -f1), growing)"
+  else echo "WARNING: recording to $out but file isn't growing; ffmpeg may be stuck. Run: callrec stop"; fi
 }
 
 case "${1:-}" in
