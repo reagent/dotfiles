@@ -11,17 +11,28 @@
 #   callrec stop           stop and finish the file
 #   callrec status         is it recording?
 #   callrec devices        list audio devices ffmpeg can see
+#   callrec transcribe [file]  transcribe with local Whisper (default: latest
+#                          recording) -> .txt next to the .m4a
+#
+# Transcription setup (once):
+#   brew install whisper-cpp
+#   mkdir -p ~/.local/share/whisper && curl -fLo ~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin \
+#     https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
 #
 # Env overrides:
 #   CALLREC_MIC   mic device name or index (default: "default", the system input)
 #   CALLREC_CALL  call-audio device (default: "BlackHole 2ch")
 #   CALLREC_DIR   output folder (default: ~/Recordings)
+#   CALLREC_MODEL Whisper model (default: ~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin)
+#   CALLREC_LANG  spoken language for Whisper, or "auto" (default: en)
 
 set -euo pipefail
 
 MIC="${CALLREC_MIC:-default}"
 CALL="${CALLREC_CALL:-BlackHole 2ch}"
 DIR="${CALLREC_DIR:-$HOME/Recordings}"
+MODEL="${CALLREC_MODEL:-$HOME/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin}"
+LANG_="${CALLREC_LANG:-en}"
 STATE="${TMPDIR:-/tmp}/callrec"
 PIDFILE="$STATE/pid"
 OUTFILE="$STATE/out"
@@ -103,10 +114,35 @@ status() {
   else echo "WARNING: recording to $out but file isn't growing; ffmpeg may be stuck. Run: callrec stop"; fi
 }
 
+transcribe() {
+  command -v whisper-cli >/dev/null || die "whisper-cli not found (brew install whisper-cpp)"
+  [[ -f "$MODEL" ]] || die "Whisper model not found: $MODEL (see setup: callrec help)"
+  local in="${1:-}"
+  if [[ -z "$in" ]]; then
+    in="$(ls -t "$DIR"/*.m4a 2>/dev/null | head -1 || true)"
+    [[ -n "$in" ]] || die "no recordings in $DIR"
+  fi
+  [[ -f "$in" ]] || die "not found: $in"
+  if running && [[ "$(cat "$OUTFILE")" -ef "$in" ]]; then
+    die "$in is still recording; run callrec stop first"
+  fi
+
+  local base="${in%.*}" tmp wav
+  tmp="$(mktemp -d -t callrec)"; wav="$tmp/audio.wav"
+  trap 'rm -rf "$tmp"' RETURN
+  echo "Transcribing $in ..."
+  ffmpeg -hide_banner -nostdin -loglevel error -y -i "$in" -ar 16000 -ac 1 -c:a pcm_s16le "$wav"
+  whisper-cli -m "$MODEL" -f "$wav" -l "$LANG_" -np -otxt -of "$base" >/dev/null 2>"$base.whisper.log" \
+    || { cat "$base.whisper.log" >&2; die "whisper failed"; }
+  rm -f "$base.whisper.log"
+  echo "Saved $base.txt"
+}
+
 case "${1:-}" in
   start) shift; start "${1:-}" ;;
   stop) stop ;;
   status) status ;;
   devices) devices ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  transcribe) shift; transcribe "${1:-}" ;;
+  *) sed -n '2,/^$/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 1 ;;
 esac
